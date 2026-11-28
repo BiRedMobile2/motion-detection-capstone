@@ -1,11 +1,11 @@
-# First run against the real camera. Answers the questions the stubbed tests
-# cannot: what the frames actually contain, whether they are oriented the way
-# we assume, and whether a burst gets distinct frames.
+# Checks the real camera end to end: what the frames contain, whether the
+# orientation matches what the code expects, read speed, and whether a burst
+# returns distinct frames. Run it any time the camera or the machine changes.
 #
 #   python smoke_test_camera.py
 #
-# Needs the camera, the DLLs and numpy/OpenCV. No Qt, so it runs even if
-# PySide6 is not set up yet. Writes two files you should look at afterwards.
+# Needs the camera, the DLLs and numpy/OpenCV.
+# Writes two files you should look at afterwards.
 
 import ctypes as ct
 import os
@@ -31,8 +31,7 @@ def main():
     try:
         return run_checks(dll)
     finally:
-        # Always hand the camera back. Leaving it open makes every later run
-        # fail the same way, and you can hear the shutter still going.
+        
         print("stopping camera...")
         dll.StopCamera()
 
@@ -62,7 +61,7 @@ def run_checks(dll):
         grab()
         time.sleep(0.05)
 
-    # ---- 1. what is actually in a frame -----------------------------------
+    # Checks to see if the camera is working and the frames are plausible. Returns 0 if all checks pass, 1 if any fail.
     print("\n1. frame contents")
     frame = grab()
     if frame is None:
@@ -76,17 +75,21 @@ def run_checks(dll):
     print(f"  mean       {frame.mean():.2f}")
     print(f"  median     {np.median(frame):.2f}")
 
+    # Check if the frame values look like degrees C or raw counts. If the minimum is between 10 and 40, and the maximum is between 20 and 50, we assume it's degrees C. Otherwise, we assume it's raw counts. This is expected; body_mask uses Otsu's method to pick its threshold from the frame's own histogram, so absolute units do not matter.
     if 10 < frame.min() < 40 and 20 < frame.max() < 50:
         print("  -> looks like degrees C")
     else:
         print("  -> raw counts, not degrees. That is expected; body_mask")
         print("     picks its cut with Otsu and does not need absolute units.")
 
-    # ---- 2. does Otsu separate anything -----------------------------------
+    # does Otsu separate anything
     print("\n2. what the body mask picks up")
+
     mask = md.body_mask(frame)
+    # room is the median temperature of the pixels not in the mask, and subject is the median temperature of the pixels in the mask. The difference is the contrast between the subject and the room.
     room = float(np.median(frame[~mask]))
     subject = float(np.median(frame[mask]))
+
     print(f"  coverage   {mask.mean() * 100:.1f}% of the frame")
     print(f"  contrast   {subject - room:.0f} counts over the room")
     if mask.mean() < 0.02:
@@ -98,7 +101,7 @@ def run_checks(dll):
     else:
         print("  -> plausible: part body, part background.")
 
-    # ---- 3. how fast can we read ------------------------------------------
+    # How fast can we read 
     print("\n3. read speed")
     started = time.perf_counter()
     reads = 20
@@ -107,13 +110,15 @@ def run_checks(dll):
     per_frame = (time.perf_counter() - started) / reads
     print(f"  {per_frame * 1000:.1f} ms per read  ({1 / per_frame:.1f} reads/s)")
 
-    # ---- 4. does a burst get DIFFERENT frames -----------------------------
+    # Does a burst get DIFFERENT frames
+
     # If the camera is slower than the burst pacing, consecutive reads return
     # the same frame. The motion check would then compare a frame to itself,
     # score a perfect match, and pass everything.
     print("\n4. burst frames are distinct")
     frames = []
     interval = BURST_SECONDS / max(BURST_FRAMES - 1, 1)
+
     while len(frames) < BURST_FRAMES:
         at = time.perf_counter()
         f = grab()
@@ -124,17 +129,19 @@ def run_checks(dll):
             time.sleep(left)
 
     duplicates = 0
+
     for i in range(1, len(frames)):
         if np.array_equal(frames[i], frames[i - 1]):
             duplicates += 1
     print(f"  {len(frames)} frames, {duplicates} identical to the one before")
+
     if duplicates:
         print("  -> DUPLICATES. Raise BURST_SECONDS or lower BURST_FRAMES, or")
         print("     every burst will look perfectly still.")
     else:
         print("  -> all distinct.")
 
-    # ---- 5. leave something to look at ------------------------------------
+    # Leave something to look at
     print("\n5. files for you to check")
     npy_path = os.path.join(THIS_DIR, "smoke_frame.npy")
     jpg_path = os.path.join(THIS_DIR, "smoke_frame.jpg")

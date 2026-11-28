@@ -37,6 +37,7 @@ def main():
     args = parser.parse_args()
 
     frame = middle_frame(args.folder)
+    
     if frame is None:
         raise SystemExit(f"no frames in {args.folder}")
 

@@ -37,21 +37,39 @@ def middle_frame(folder):
 
 
 def report(folder, span=False):
+
     frame = middle_frame(folder)
+
     if frame is None:
         return
+    
     mask = md.body_mask(frame)
+
+    # edge is true if any part of the mask touches the image border.
     edge = bool(mask[0].any() or mask[-1].any()
                 or mask[:, 0].any() or mask[:, -1].any())
+
+    # count is the number of connected components, excluding the background. _ is the label image, stats is a table of component properties, and _ is the centroid coordinates.
+    # We need this to compute stray, the share of the mask that is not its largest piece.
     count, _, stats, _ = cv2.connectedComponentsWithStats(
         mask.astype(np.uint8), 8)
+
+    # areas is a list of the areas of the connected components, sorted from largest to smallest.
     areas = sorted(stats[1:, cv2.CC_STAT_AREA], reverse=True)
+
+    # stray is the sum of the areas of all but the largest component, divided by the total area of all components.
     stray = sum(areas[1:]) / sum(areas) if areas else 0.0
+
+    # The line to print is the position name, the coverage percentage, the number of blobs, the stray percentage, and optionally the height and width of the mask in pixels.
     line = (f"{os.path.basename(folder):>12}{100 * mask.mean():9.0f}%"
             f"{count - 1:8d}{100 * stray:9.1f}%")
+
+    # If span is true, we also print the height and width of the mask in pixels. We compute this by finding the rows and columns that contain any part of the mask, and taking the difference between the maximum and minimum indices.
     if span:
         rows = np.where(mask.any(axis=1))[0]
         cols = np.where(mask.any(axis=0))[0]
+
+        # If the mask is empty, we print dashes instead of numbers. Otherwise, we print the height and width of the mask in pixels.
         if rows.size:
             line += f"{rows.max() - rows.min() + 1:9d}{cols.max() - cols.min() + 1:9d}"
         else:
@@ -69,15 +87,22 @@ def main():
     args = parser.parse_args()
 
     for target in args.targets:
+
         folders = sorted(d for d in glob.glob(os.path.join(target, "*"))
                          if os.path.isdir(d))
+        
         if not folders:                      # a single position folder
             folders = [target]
+
         print(f"\n{target}")
+
         header = f"{'position':>12}{'coverage':>10}{'blobs':>8}{'stray':>10}"
+
         if args.span:
             header += f"{'rows px':>9}{'cols px':>9}"
+
         print(header)
+        
         for folder in folders:
             report(folder, args.span)
     print()

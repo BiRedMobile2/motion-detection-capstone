@@ -5,8 +5,7 @@
 #   outline overlap  how much the two body outlines agree, 0 to 1
 #   pixel shift      how far the image slid, in pixels
 #
-# Neither number is thrown off by the skin slowly warming or cooling, which is
-# what makes this harder than it first looks.
+# Neither number is thrown off by the skin slowly warming or cooling.
 #
 # Only ever compare frames from the SAME camera angle. Across angles, the rig's
 # own rotation reads as patient movement.
@@ -19,41 +18,18 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-# Calibrated 2026-10-08 against the camera, five 60-second runs with a
-# volunteer. Figures are the worst case over a 1-second burst window:
-#
-#              IoU median   IoU worst   shift worst
-#   still            0.996       0.987       0.77 px
-#   breathing        0.994       0.981       1.16 px
-#   small moves      0.993       0.735    (unusable, see below)
-#   large moves      0.992       0.372    (unusable, see below)
-#
-# IoU does the real work. Still and breathing never fell below 0.981 across
-# 5000+ pairs; movement reached 0.372. MIN_IOU sits in the gap.
+# How much two body outlines must agree for a pair of frames to count as the
+# same pose. Below this, the patient moved. Measurements in the Spec Guide.
 MIN_IOU = 0.97
 
-# Secondary. Phase correlation measures how far the WHOLE SCENE translated, and
-# most of the scene is stationary room and rig, so a patient turning in place
-# barely registers - large moves scored IoU 0.42 while reporting half a pixel.
-# When it does break down it returns nonsense (1622 px on a 640x512 image).
-# Small moves did produce honest 2-3 px translations, which is what this cut is
-# for; it is not a substitute for the IoU check.
+# How far the whole image may slide between frames. Secondary to the outline
+# check, which is what catches a patient turning in place. Measurements in the
+# Spec Guide.
 MAX_SHIFT_PX = 2.0
 
 # Tells "didn't move" apart from "couldn't tell". A blank or blown-out frame
-# gives phaseCorrelate nothing to lock onto, and the shift it returns is often
-# near zero - which would otherwise look like a perfectly still patient and
-# pass. Below this confidence, the shift is rejected instead of believed.
-#
-# Measured across four runs. The response is NOT bounded to 0-1:
-#
-#   still        never below 1.03
-#   breathing    worst 0.42
-#   movement     worst -0.04, with 5-16 pairs per run under this cut
-#
-# A negative response means no correlation peak was found at all. 0.01 sits in
-# the dead zone between breathing and outright failure, so the guard fires only
-# when the measurement has collapsed - never on a patient who merely moved.
+# gives phase correlation nothing to lock onto, and the near-zero shift it
+# returns would otherwise pass as a still patient. Measurements in the Spec Guide.
 MIN_CONFIDENCE = 0.01
 
 @dataclass
@@ -63,9 +39,7 @@ class Thresholds:
     min_iou: float = MIN_IOU
     max_shift_px: float = MAX_SHIFT_PX
     min_confidence: float = MIN_CONFIDENCE
-    # How many consecutive failing pairs before the burst is rejected. Breathing
-    # moves the chest wall slightly and periodically; requiring two in a row
-    # stops one noisy frame from throwing the capture away.
+    # How many consecutive failing pairs before the burst is rejected. 
     consecutive_failures: int = 2
 
 
@@ -126,14 +100,14 @@ def body_mask(frame: np.ndarray) -> np.ndarray:
            chosen by Otsu from the frame's own histogram, so the absolute units
            do not matter.
 
-    The subject needs roughly 150 counts of contrast over the room for this to
-    isolate it. Measured on the bench 2026-11-25: clean at 163 counts, broken
-    at 130, where the cut falls far enough that background joins the mask.
     """
+    # blurred is a 5x5 Gaussian blur of the frame, converted to 8-bit. It is used to reduce noise before thresholding.
     blurred = cv2.GaussianBlur(to_uint8(frame), (5, 5), 0)
+
+    #mask is a binary mask of the warm body against the cooler room, obtained by Otsu's thresholding on the blurred frame.
     _, mask = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
-    # Drop speckle without eating the real outline.
+    # kernel is a 5x5 square structuring element used for morphological operations. The mask is opened and closed to remove small noise and fill small holes.
     kernel = np.ones((5, 5), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
@@ -145,12 +119,7 @@ def body_mask(frame: np.ndarray) -> np.ndarray:
     # mask. None of them move when the patient does, so they hold the overlap
     # up and make real motion read as smaller than it is.
     #
-    # Measured on the bench 2026-11-09: a warm turntable deck contributed up to
-    # 9% of the mask and swung by 3200 px across one 28-minute run, producing
-    # eight rejections that were entirely the platform. With the deck excluded,
-    # the subject's own overlap held between 0.976 and 0.994 with no trend.
-    #
-    # On a frame with one warm region this is a no-op.
+   
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
     if count > 2:                       # background, plus more than one region
         largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
@@ -176,7 +145,10 @@ def pixel_shift(a: np.ndarray, b: np.ndarray):
     """
     fa = to_uint8(a).astype(np.float32)
     fb = to_uint8(b).astype(np.float32)
+
+    # The Hanning window reduces edge effects in the Fourier transform. It is a 2D window of the same size as the frames, with values that taper to zero at the edges. This helps to minimize artifacts in the phase correlation result.
     window = cv2.createHanningWindow((fa.shape[1], fa.shape[0]), cv2.CV_32F)
+    
     (dx, dy), confidence = cv2.phaseCorrelate(fa, fb, window)
     return dx, dy, float(np.hypot(dx, dy)), float(confidence)
 

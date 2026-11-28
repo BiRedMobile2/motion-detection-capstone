@@ -23,19 +23,9 @@ from  PySide6.QtGui import QImage, QPixmap
 
 import motion_detection as md
 
-# Frames per burst and how long to spread them over.
-#
-# A second, measured. A shorter window does give the patient less time to drift
-# inside one burst, but it shrinks real movement by exactly the same mechanism,
-# and movement is what we are trying to see. Worst-5% IoU on a run with
-# deliberate small shoulder shifts:
-#
-#   0.25s  0.944      0.5s  0.848      1.0s  0.712      2.0s  0.633
-#
-# Against a breathing volunteer's 0.987 at the same window, 1 second separates
-# movement from breathing about twice as well as half a second does. 2 seconds
-# separates better still, but leaves more of the burst exposed to drift for a
-# gain that is already past the threshold.
+# Frames per burst and how long to spread them over. 1 second, measured: a
+# shorter window shrinks real movement along with the drift, a longer one
+# leaves more of the burst exposed to it. Measurements in the Spec Guide.
 BURST_FRAMES = 5
 BURST_SECONDS = 1.0
 
@@ -59,10 +49,7 @@ class IRCameraCapture(QWidget):
         self.irCameraWorker.start()
         self.irCameraWorker.ImageUpdate.connect(self.ImageUpdateSlot)
 
-        # Default handlers, so a capture reports something out of the box.
-        # Qt allows several listeners per signal, so connect your own alongside
-        # these rather than replacing them:
-        #   capture.irCameraWorker.BurstFinished.connect(self.my_handler)
+        
         self.irCameraWorker.BurstFinished.connect(self.on_burst)
         self.irCameraWorker.OperatorAlert.connect(self.on_alert)
         self.irCameraWorker.RecordingStopped.connect(self.on_recording_stopped)
@@ -124,6 +111,8 @@ class IRCameraCapture(QWidget):
 
 
 class irCameraReader(QThread):
+
+    # Signals to the GUI thread. The GUI thread can connect to these signals to receive updates from the camera thread.
     ImageUpdate = Signal(QImage)
     BurstFinished = Signal(int, object, object, object)  # position, BurstResult, kept frame, all frames
     OperatorAlert = Signal(int, str)              # position, why it gave up
@@ -187,8 +176,7 @@ class irCameraReader(QThread):
 
         while self.ThreadActive:
 
-            # A queued capture takes the camera for itself; the feed resumes
-            # once it is done.
+            # Check if a position capture has been requested. If so, run it and continue the loop. Otherwise, grab a frame from the camera and emit it to the GUI thread.
             with self._lock:
                 pending, self._pending = self._pending, None
             if pending is not None:
@@ -206,9 +194,11 @@ class irCameraReader(QThread):
                 ConvertToQtFormat = QImage(self.ir_img.data, self.ir_img.shape[1], self.ir_img.shape[0], QImage.Format_BGR888)
                 Pic = ConvertToQtFormat.scaled(815, 615, Qt.KeepAspectRatio)
 
+                # If the feed is not paused, emit the image to the GUI thread. Otherwise, do not emit it.
                 if not self.feedNoShow:
                     self.ImageUpdate.emit(Pic)
 
+                # If a recording is in progress, save the frame to the recording folder. Otherwise, do not save it.
                 with self._lock:
                     recording = self._recording
                 if recording is not None:
@@ -233,6 +223,7 @@ class irCameraReader(QThread):
         """
         frames = []
         interval = seconds / max(count - 1, 1)
+
         while len(frames) < count and self.ThreadActive:
             started = time.perf_counter()
             frame = self.ReadTemperatureFrame()
@@ -283,8 +274,9 @@ class irCameraReader(QThread):
     def SaveBurst(self, folder, prefix="burst"):
         """Write every frame of the most recent burst, not just the keeper.
 
-        Each frame goes down twice: a .npy of the raw temperatures and a .jpg
-        for looking at. Returns how many frames were written.
+        Each frame produces two files: burst_00.npy holds the raw temperatures
+        and is the real data, burst_00.jpg is a viewable copy. A 5-frame burst
+        leaves 10 files. Returns the number of frames written.
         """
         os.makedirs(folder, exist_ok=True)
         for i, frame in enumerate(self.last_burst):
@@ -327,6 +319,7 @@ class irCameraReader(QThread):
 
     def _record_frame(self, rec, frame):
         """Save one frame. Camera thread only."""
+        
         now = time.perf_counter()
         if rec["interval"] > 0 and (now - rec["last_at"]) < rec["interval"]:
             return
