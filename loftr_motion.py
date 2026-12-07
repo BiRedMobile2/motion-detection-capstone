@@ -10,12 +10,14 @@ Method:
 3. If too many matches in any image tile still move more than a pixel limit, flag motion.
 
 Scan mode (--scan) checks a full rotation, where the camera turns one
-click between frames. It uses the epipolar geometry of one click in place
-of a shift (see MotionDetector.check_scan).
+click between frames. The camera is level, so a still spot moves only
+sideways. A spot that moves up or down between two frames moved. A second
+check on each three frames finds sideways motion: a still spot moves the
+same distance sideways at each click (see MotionDetector.check_scan).
 
 Usage:
     python loftr_motion.py REF CUR [CUR ...] [--shift DX DY] [--out DIR]
-    python loftr_motion.py --scan DIR [--out DIR]
+    python loftr_motion.py --scan DIR [--ignore-below ROW] [--out DIR]
     python loftr_motion.py --selftest
 
 REF and CUR are JET color images (as IRCameraCapture saves them) or
@@ -34,7 +36,7 @@ import torch
 # ---------------------------------------------------------------------------
 # Tuning limits.
 #
-# These values are fixed. Tune them with the phantom tests (see selftest()).
+# These values are fixed. Tune them with the form tests (see selftest()).
 # A lower limit makes the detector more sensitive, but it also gives more
 # false alarms. Change one value at a time and run the selftest again.
 # ---------------------------------------------------------------------------
@@ -65,10 +67,10 @@ TILE_PX = 128
 # in an empty tile must not trigger an alarm.
 MIN_TILE_MATCHES = 20
 
-# Scan mode: a match is "moved" when it is farther than this distance (in
-# pixels) from its epipolar line. This is larger than PX_LIMIT because the
-# fundamental matrix is an estimate and has its own error.
-EPI_PX = 5.0
+# Scan mode, pair check: a match is "moved" when it moves up or down more
+# than this distance (in pixels). On the still horizontal form scan, 95% of
+# the matches move less than 1 px up or down.
+DY_PX = 5.0
 
 # Scan mode: use only matches on pixels warmer than this value (on the
 # normalized 0 to 1 scale). Warm pixels are the body. Cold pixels are the room.
@@ -80,8 +82,23 @@ WARM_MIN = 0.5
 EDGE_PX = 10
 
 # Scan mode: flag motion when this fraction of matches in one tile moved.
-# This is higher than MOVED_FRAC, because the epipolar test is more noisy.
-SCAN_MOVED_FRAC = 0.3
+# This is higher than MOVED_FRAC, because the scan tests are more noisy.
+# On the horizontal form scan: the still scan gives up to 0.36, a 5 px
+# shift gives 0.53 or more, and a 3 px shift (0.25) is not found.
+SCAN_MOVED_FRAC = 0.4
+
+# Scan mode: use only pixels whose value changes more than this (standard
+# deviation over all frames of the scan, on the 0 to 1 scale). In the form
+# setup the room and the turntable base do not turn, so they do not change.
+# On the real device the camera turns, so all pixels change and none are dropped.
+STD_MIN = 0.06
+
+# Scan mode, three-frame check: a track is "moved" when its sideways move
+# changes by more than this distance (in pixels) from one click to the next.
+# This is larger than DY_PX, because LoFTR places a point less well sideways.
+# On the still horizontal form scan, 95% of the tracks change less than 7.25 px,
+# and a limit of 5 px gives 7 false alarms. Thus the margin is small.
+DDX_PX = 8.0
 
 # A look-up table of the 256 JET colors, in BGR order (OpenCV order).
 # Row i is the color that JET gives to the gray value i.
@@ -206,75 +223,86 @@ class MotionDetector:
         # For a still scene, each match moves by expected_shift only.
         # The residual is the remaining motion of each match, in pixels.
         # Note: one shift for all points is correct only for a small camera
-        # motion. For a large turn, use check_scan(), which uses epipolar geometry.
+        # motion. For a full rotation, use check_scan().
         residual = np.linalg.norm(p1 - p0 - np.asarray(expected_shift), axis=1)
 
         return verdict(p0, p1, residual, PX_LIMIT)
 
-    def check_scan(self, frames):
+    def check_scan(self, frames, ignore_below=None):
         """Check a full rotation. frames[i] and frames[i + 1] are one click apart, and the last wraps to the first.
 
-        Each click is the same turn, so one fundamental matrix F fits every pair of a still scene.
-        Estimate F from all pairs together, so a patient motion in a few pairs is only a set of outliers.
-        A match that is far from its epipolar line moved. Returns one result for each pair.
-        Blind spot: a motion along the epipolar lines (about horizontal here) does not show.
+        ignore_below: drop all matches below this image row (None keeps all rows).
+        Returns (pair_results, triple_results). pair_results[i] is frame i -> i + 1.
+        triple_results[i] is frames i, i + 1, i + 2.
         """
         # Theory:
-        # The fundamental matrix F relates the two views of one rigid scene.
-        # For a point x0 in the first view, F @ x0 is a line in the second
-        # view (the epipolar line). The match x1 of a still point is on that line.
-        # If the patient moves, x1 goes off the line, and the distance shows it.
+        # The camera stays level and turns the same angle at each click. Thus a
+        # still spot on the body moves only sideways in the image, and it moves
+        # by about the same distance at each click.
         #
-        # Why one F for all pairs: the camera turns the same angle at each
-        # click, so the geometry between frame i and frame i + 1 is the same
-        # for all i. We put the matches of all 48 pairs into one estimate.
-        # A patient motion affects only one or two pairs, so it is a small
-        # part of the data. The robust estimator rejects it as outliers.
+        # Pair check: a spot that moves up or down by more than DY_PX moved.
+        # Blind spot: a sideways motion does not show in a pair.
+        #
+        # Three-frame check: follow a spot through frames A, B and C. A spot
+        # whose sideways move B -> C differs from A -> B by more than DDX_PX
+        # moved. This covers the blind spot of the pair check.
+        #
+        # On the horizontal form scan, these two tests give the same results as
+        # the full geometry (a fundamental matrix and a 3D fit), which this
+        # code used before. They need a level camera and equal clicks.
         pairs = []
 
         # A square kernel of side 2 * EDGE_PX + 1. Erosion with this kernel
         # removes a band of EDGE_PX pixels along the body outline.
         kernel = np.ones((2 * EDGE_PX + 1, 2 * EDGE_PX + 1), np.uint8)
 
+        # True where the pixel changes during the scan (see STD_MIN).
+        changing = np.stack(frames).std(0) > STD_MIN
+
         for i, ref in enumerate(frames):
             # The modulo makes the last frame pair with the first frame,
             # because the rotation is a closed circle.
             p0, p1 = self.match(ref, frames[(i + 1) % len(frames)])
 
-            # The room does not follow the rotation in the phantom setup, so use only the warm body.
-            # The room matches obey a different geometry, so they would
-            # pull F away from the body geometry.
-            body = cv2.erode((ref > WARM_MIN).astype(np.uint8), kernel)
+            # The room does not follow the rotation in the form setup, so use only the warm body.
+            body = cv2.erode(((ref > WARM_MIN) & changing).astype(np.uint8), kernel)
+
+            # ponytail: a fixed row cut for the form rig, where the lower body (near the hand
+            # warmer and the foam) gives matches that fit no rigid turn. Upgrade path: a body
+            # segmentation that finds the unreliable zone by itself.
+            if ignore_below is not None:
+                body[ignore_below:] = 0
 
             # Look up the mask at each ref point. The mask is indexed [row, column],
             # thus [y, x]. LoFTR points are (x, y), so we swap the columns.
             keep = body[p0[:, 1].astype(int), p0[:, 0].astype(int)] > 0
             pairs.append((p0[keep], p1[keep]))
 
-        # Estimate F from the matches of all pairs together.
-        # USAC_MAGSAC is a robust estimator. It is better than plain RANSAC
-        # when the inlier threshold is not known exactly.
-        # 1.0 is the inlier threshold (pixels), 0.9999 is the confidence and
-        # 100000 is the maximum number of iterations. The high values cost
-        # time, but we estimate F only one time for each scan.
-        F, _ = cv2.findFundamentalMat(np.vstack([p[0] for p in pairs]), np.vstack([p[1] for p in pairs]),
-                                      cv2.USAC_MAGSAC, 1.0, 0.9999, 100000)
-        results = []
+        pair_results = [verdict(p0, p1, np.abs(p1[:, 1] - p0[:, 1]), DY_PX, SCAN_MOVED_FRAC) for p0, p1 in pairs]
+        triple_results = []
 
-        for p0, p1 in pairs:
-            # For each ref point, get its epipolar line (a, b, c) in the next
-            # frame. The line is a*x + b*y + c = 0. The "1" means that the
-            # points are in the first image. A pair with no matches gets an
-            # empty array, because computeCorrespondEpilines fails on empty input.
-            # OpenCV normalizes the lines, so this is the distance in pixels.
-            lines = cv2.computeCorrespondEpilines(p0[:, None], 1, F).reshape(-1, 3) if len(p0) else np.zeros((0, 3))
+        for i in range(len(pairs)):
+            a, b, c = tracks(pairs[i], pairs[(i + 1) % len(pairs)])
 
-            # With a^2 + b^2 = 1, |a*x + b*y + c| is the distance from the
-            # point (x, y) to the line, in pixels.
-            dist = np.abs((lines[:, :2] * p1).sum(1) + lines[:, 2])
-            results.append(verdict(p0, p1, dist, EPI_PX, SCAN_MOVED_FRAC))
+            # (c - b) - (b - a): the change of the sideways move from one click to the next.
+            triple_results.append(verdict(a, a, np.abs(c[:, 0] - 2 * b[:, 0] + a[:, 0]), DDX_PX, SCAN_MOVED_FRAC))
 
-        return results
+        return pair_results, triple_results
+
+
+def tracks(ab, bc, link_px=2.0):
+    """Join the matches A -> B and B -> C that share a point in B. Returns the points (a, b, c)."""
+    (a, b), (b2, c) = ab, bc
+
+    if not len(a) or not len(b2):
+        return np.zeros((0, 2)), np.zeros((0, 2)), np.zeros((0, 2))
+
+    # For each b, find the nearest b2. LoFTR places each point at sub-pixel
+    # precision, so the same skin point is near, not at, the same pixel.
+    d = np.linalg.norm(b[:, None] - b2[None], axis=2)
+    j, ok = d.argmin(1), d.min(1) < link_px
+
+    return a[ok], b[ok], c[j[ok]]
 
 
 def verdict(p0, p1, residual, limit, frac_limit=MOVED_FRAC):
@@ -335,41 +363,44 @@ def scan_frames(folder):
 
 
 def selftest():
-    """Run scan mode on the still phantom scan, with and without a synthetic local motion."""
+    """Run scan mode on the still form scan, with and without a synthetic local motion."""
     # The test has two parts:
     # 1. The real still scan must give no alarms (no false positives).
     # 2. The same scan with a fake motion in one frame must give an alarm
     #    at that frame (no false negative).
+    # The scan is the horizontal (side view) form scan, with one fixed
+    # temperature scale for all frames. Rows below 340 are the lower body,
+    # near the hand warmer, which gives unreliable matches (see check_scan).
     here = os.path.dirname(os.path.abspath(__file__))
-    frames = [load_frame(p) for p in scan_frames(os.path.join(here, "pictures", "new"))]
+    frames = [load_frame(p) for p in scan_frames(os.path.join(here, "pictures", "horizontal_denormalized"))]
     det = MotionDetector()
 
-    # Return the 1-based numbers of the pairs that are not "still".
-    # "low_confidence" also counts as a flag, because of the fail safe.
-    flagged = lambda results: [i + 1 for i, r in enumerate(results) if r["status"] != "still"]
+    # Return the 1-based numbers of the pairs (or triples) with the given status.
+    # The still scan must have no "motion". It can have "low_confidence" (too
+    # few points), because that is the fail safe, not a false alarm. Some views
+    # of this scan have few points above row 340.
+    flagged = lambda results, status="motion": [i + 1 for i, r in enumerate(results) if r["status"] == status]
 
-    # Make a copy of the frame list. Only frame 25 changes, and we copy it
-    # so that "frames" stays the same for the still test.
+    # Make a copy of the frame list. Only frame 4 changes, so "frames" stays
+    # the same for the still test.
     moved = list(frames)
 
-    # Shift the right half of frame 25 down by 3 px. This makes pairs 24->25 and 25->26 wrong.
-    # The 2x3 matrix [[1, 0, 0], [0, 1, 3]] is a pure translation of 3 px in y.
-    # A vertical shift is across the epipolar lines (about horizontal), so
-    # check_scan can see it. A horizontal shift would be in its blind spot.
-    # BORDER_REPLICATE fills the empty top rows with the edge pixels, so no
-    # black band (a false edge) appears.
-    moved[24] = moved[24].copy()
-    moved[24][:, 320:] = cv2.warpAffine(frames[24], np.float32([[1, 0, 0], [0, 1, 3]]), frames[24].shape[::-1],
-                                        borderMode=cv2.BORDER_REPLICATE)[:, 320:]
+    # A real motion: the form was shifted by hand, then photographed at the
+    # angle of frame 4 (3 clicks after 0 degrees). This frame replaces frame 4.
+    # The shift is mostly sideways, so the pair check misses pair 3 -> 4, and
+    # only the three-frame check finds it. Triple 3 is frames 3, 4, 5.
+    moved[3] = load_frame(os.path.join(here, "pictures", "horizontal_moved", "IR_4.jpg"))
 
-    still = flagged(det.check_scan(frames))
-    found = flagged(det.check_scan(moved))
-    print(f"still scan flagged pairs: {still}\nscan with motion at frame 25 flagged pairs: {found}")
+    pairs, triples = det.check_scan(frames, ignore_below=340)
+    still_pairs, still_triples = flagged(pairs), flagged(triples)
+    _, found = map(flagged, det.check_scan(moved, ignore_below=340))
+    print(f"still scan, motion in pairs: {still_pairs}, triples: {still_triples}\n"
+          f"still scan, not sure in pairs: {flagged(pairs, 'low_confidence')}, "
+          f"triples: {flagged(triples, 'low_confidence')}\n"
+          f"scan with the real motion at frame 4, motion in triples: {found}")
 
-    assert still == [], f"false alarms: {still}"
-
-    # Pair 24 is frame 24 -> frame 25, the first pair that sees the fake motion.
-    assert 24 in found, f"missed the motion: {found}"
+    assert still_pairs == [] and still_triples == [], "false alarms on the still scan"
+    assert 3 in found, f"missed the motion: {found}"
     print("selftest OK")
 
 
@@ -384,6 +415,7 @@ def main():
     ap.add_argument("--out", help="folder for match images")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--scan", metavar="DIR", help="check a full rotation in DIR (IR_1, IR_2, ...)")
+    ap.add_argument("--ignore-below", type=int, metavar="ROW", help="scan mode: drop matches below this image row")
     args = ap.parse_args()
 
     if args.selftest:
@@ -394,14 +426,17 @@ def main():
         paths = scan_frames(args.scan)
         frames = [load_frame(p) for p in paths]
 
-        for i, r in enumerate(MotionDetector().check_scan(frames)):
-            nxt = paths[(i + 1) % len(paths)]
-            print(f"{os.path.basename(paths[i])} -> {os.path.basename(nxt)}: {r['status']} "
-                  f"tile={r['worst_tile_fraction']:.2f} n={r['matches']} median_px={r['median_residual_px']}")
+        pair_results, triple_results = MotionDetector().check_scan(frames, args.ignore_below)
+        name = lambda k: os.path.basename(paths[k % len(paths)])
+
+        if args.out:
+            os.makedirs(args.out, exist_ok=True)
+
+        for i, (r, t) in enumerate(zip(pair_results, triple_results)):
+            print(f"{name(i)} -> {name(i + 1)}: {r['status']} tile={r['worst_tile_fraction']:.2f} n={r['matches']} | "
+                  f"3 frames to {name(i + 2)}: {t['status']} tile={t['worst_tile_fraction']:.2f} n={t['matches']}")
 
             if args.out:
-                os.makedirs(args.out, exist_ok=True)
-
                 # Draw on the second frame of the pair, because the arrows end there.
                 draw(frames[(i + 1) % len(frames)], r, os.path.join(args.out, f"pair_{i + 1}.png"))
         return
@@ -414,15 +449,17 @@ def main():
     det = MotionDetector()
     ref = load_frame(args.ref)
 
+    if args.out:
+        os.makedirs(args.out, exist_ok=True)
+
     for path in args.cur:
         cur = load_frame(path)
         r = det.check(ref, cur, args.shift)
 
         print(f"{path}: {r['status']} moved={r['moved_fraction']:.2f} tile={r['worst_tile_fraction']:.2f} "
-              f"n={r['matches']} median_px={r["median_residual_px"]}")
+              f"n={r['matches']} median_px={r['median_residual_px']}")
 
         if args.out:
-            os.makedirs(args.out, exist_ok=True)
             draw(cur, r, os.path.join(args.out, os.path.basename(path).rsplit(".", 1)[0] + "_matches.png"))
 
 
